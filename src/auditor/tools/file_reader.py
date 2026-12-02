@@ -101,6 +101,12 @@ class FileReaderTool(Tool):
 
         lines = text.splitlines()
         total_lines = len(lines)
+        if params.start_line > total_lines:
+            return ToolResult.failure(
+                ToolErrorType.INVALID_INPUT,
+                f"start_line ({params.start_line}) exceeds total_lines ({total_lines}).",
+            )
+
         start_idx = params.start_line - 1
         end_idx = params.end_line if params.end_line is not None else total_lines
         selected_lines = lines[start_idx:end_idx]

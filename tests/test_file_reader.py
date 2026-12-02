@@ -119,3 +119,16 @@ def test_file_reader_failure_injection(
     second = tool.run({"path": "hello.txt"})
     assert second.ok is True
     assert second.data["content"] == "hello"
+
+
+def test_file_reader_rejects_start_line_exceeding_total_lines(tmp_path: Path) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="fr_oob")
+    (ctx.workspace_dir / "short.txt").write_text("one\ntwo\n", encoding="utf-8")
+
+    tool = FileReaderTool(ctx)
+    res = tool.run({"path": "short.txt", "start_line": 5})
+
+    assert res.ok is False
+    assert res.error is not None
+    assert res.error.type == ToolErrorType.INVALID_INPUT
+    assert "total_lines (2)" in res.error.message
