@@ -206,6 +206,61 @@ def test_github_http_error_mappings(tmp_path: Path) -> None:
     assert res_bad_json.error.type == ToolErrorType.UNEXPECTED
 
 
+@pytest.mark.parametrize("bad_ref", ["../../user", "/main", "main..dev", "bad ref"])
+def test_github_fetch_rejects_invalid_ref(tmp_path: Path, bad_ref: str) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="bad_ref")
+    tool = GitHubFetchTool(
+        ctx,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    )
+
+    tree_res = tool.run({"action": "list_tree", "owner": "o", "repo": "r", "ref": bad_ref})
+    assert tree_res.ok is False
+    assert tree_res.error is not None
+    assert tree_res.error.type == ToolErrorType.INVALID_INPUT
+
+    dl_res = tool.run(
+        {
+            "action": "download_file",
+            "owner": "o",
+            "repo": "r",
+            "path": "README.md",
+            "ref": bad_ref,
+        }
+    )
+    assert dl_res.ok is False
+    assert dl_res.error is not None
+    assert dl_res.error.type == ToolErrorType.INVALID_INPUT
+
+
+def test_github_fetch_accepts_slash_ref_and_percent_encodes_path(tmp_path: Path) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="encode_path")
+    seen_urls: list[str] = []
+    content_b64 = base64.b64encode(b"hello").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"type": "file", "encoding": "base64", "size": 5, "content": content_b64},
+        )
+
+    tool = GitHubFetchTool(ctx, transport=httpx.MockTransport(handler))
+    res = tool.run(
+        {
+            "action": "download_file",
+            "owner": "o",
+            "repo": "r",
+            "ref": "feature/x",
+            "path": "docs/my file #1?.md",
+        }
+    )
+
+    assert res.ok is True
+    assert len(seen_urls) == 1
+    assert "/repos/o/r/contents/docs/my%20file%20%231%3F.md?ref=feature%2Fx" in seen_urls[0]
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_error"),
     [

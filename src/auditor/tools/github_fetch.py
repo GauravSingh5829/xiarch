@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -16,6 +16,22 @@ from auditor.run_context import RunContext
 from auditor.tools.base import Tool
 
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_WIN_FORBIDDEN_RE = re.compile(r'[<>:"|?*]')
+
+
+def _safe_local_rel_path(rel_path: Path) -> Path:
+    """Replace OS-forbidden filename characters in path parts for local workspace writes."""
+    return Path(*(_WIN_FORBIDDEN_RE.sub("_", part) for part in rel_path.parts))
+
+
+def validate_git_ref(ref: str) -> str:
+    """Validate a git ref against safe characters, rejecting leading '/' or '..' segments."""
+    if not ref or ref.startswith("/") or not _REF_RE.match(ref):
+        raise ValueError(f"Invalid git ref: {ref!r}.")
+    if ".." in ref:
+        raise ValueError(f"Invalid git ref (contains '..'): {ref!r}.")
+    return ref
 
 
 def parse_github_repo_url(url: str) -> tuple[str, str]:
@@ -277,16 +293,22 @@ class GitHubFetchTool(Tool):
         self, client: httpx.Client, owner: str, repo: str, params: GitHubFetchInput
     ) -> ToolResult | dict[str, Any]:
         ref = params.ref
-        if not ref:
+        if ref is not None:
+            try:
+                ref = validate_git_ref(ref)
+            except ValueError as exc:
+                return ToolResult.failure(ToolErrorType.INVALID_INPUT, str(exc))
+        else:
             info = self._request_json(client, "GET", f"/repos/{owner}/{repo}")
             if isinstance(info, ToolResult):
                 return info
             ref = str(info.get("default_branch") or "HEAD")
 
+        encoded_ref = quote(ref, safe="/")
         tree_payload = self._request_json(
             client,
             "GET",
-            f"/repos/{owner}/{repo}/git/trees/{ref}",
+            f"/repos/{owner}/{repo}/git/trees/{encoded_ref}",
             params={"recursive": "1"},
         )
         if isinstance(tree_payload, ToolResult):
@@ -343,11 +365,18 @@ class GitHubFetchTool(Tool):
                 f"Invalid repository file path: {params.path!r}.",
             )
 
+        if params.ref is not None:
+            try:
+                validate_git_ref(params.ref)
+            except ValueError as exc:
+                return ToolResult.failure(ToolErrorType.INVALID_INPUT, str(exc))
+
         query = {"ref": params.ref} if params.ref else None
+        encoded_path = quote(rel_path.as_posix(), safe="/")
         payload = self._request_json(
             client,
             "GET",
-            f"/repos/{owner}/{repo}/contents/{rel_path.as_posix()}",
+            f"/repos/{owner}/{repo}/contents/{encoded_path}",
             params=query,
         )
         if isinstance(payload, ToolResult):
@@ -397,7 +426,8 @@ class GitHubFetchTool(Tool):
             )
 
         repo_dir = (self._run_context.workspace_dir / f"{owner}__{repo}").resolve()
-        target_path = (repo_dir / rel_path).resolve()
+        local_rel = _safe_local_rel_path(rel_path)
+        target_path = (repo_dir / local_rel).resolve()
         if not target_path.is_relative_to(repo_dir):
             return ToolResult.failure(
                 ToolErrorType.INVALID_INPUT,
@@ -411,7 +441,7 @@ class GitHubFetchTool(Tool):
             "owner": owner,
             "repo": repo,
             "path": rel_path.as_posix(),
-            "relative_path": f"{owner}__{repo}/{rel_path.as_posix()}",
+            "relative_path": f"{owner}__{repo}/{local_rel.as_posix()}",
             "saved_path": str(target_path),
             "size_bytes": len(raw_bytes),
         }
