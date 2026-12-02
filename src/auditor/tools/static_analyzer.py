@@ -125,6 +125,7 @@ class StaticAnalyzerTool(Tool):
         cmd = [
             self._ruff_executable,
             "check",
+            "--isolated",
             "--output-format",
             "json",
             "--no-cache",

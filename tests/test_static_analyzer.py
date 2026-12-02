@@ -134,3 +134,15 @@ def test_static_analyzer_sorts_caps_and_summarizes_findings_and_metrics(
     assert top_metric["longest_function"]["name"] == "longest"
     assert top_metric["missing_docstring_count"] == 8
     assert len(top_metric["missing_docstring_examples"]) == 5
+
+
+def test_static_analyzer_ignores_workspace_ruff_toml(tmp_path: Path) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="sa_isolated")
+    (ctx.workspace_dir / "ruff.toml").write_text('[lint]\nignore = ["F401"]\n', encoding="utf-8")
+    (ctx.workspace_dir / "mod.py").write_text("import os\n", encoding="utf-8")
+
+    tool = StaticAnalyzerTool(ctx)
+    res = tool.run({"target_path": "."})
+
+    assert res.ok is True
+    assert any(f["rule"] == "F401" for f in res.data["findings"])
