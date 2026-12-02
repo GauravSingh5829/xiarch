@@ -95,7 +95,7 @@ class _FailureInjectingTransport(httpx.BaseTransport):
 class GitHubFetchInput(BaseModel):
     """Validated input schema for the `github_fetch` tool."""
 
-    action: Literal["parse_url", "repo_info", "list_tree", "download_file"]
+    action: Literal["parse_url", "repo_info", "list_tree", "download_file", "download_files"]
     url: str | None = Field(default=None, description="GitHub repository URL.")
     owner: str | None = Field(default=None, description="GitHub repository owner.")
     repo: str | None = Field(default=None, description="GitHub repository name.")
@@ -103,6 +103,14 @@ class GitHubFetchInput(BaseModel):
     path: str | None = Field(
         default=None,
         description="File path (for download_file) or optional path prefix (for list_tree).",
+    )
+    paths: list[str] | None = Field(
+        default=None,
+        description="List of file paths for download_files (max 30).",
+    )
+    extensions: list[str] | None = Field(
+        default=None,
+        description="Optional file extensions filter for list_tree (e.g. ['.py']).",
     )
     max_entries: int = Field(default=200, ge=1, le=1000)
 
@@ -266,6 +274,8 @@ class GitHubFetchTool(Tool):
                 return self._handle_list_tree(client, owner, repo, params)
             if params.action == "download_file":
                 return self._handle_download_file(client, owner, repo, params)
+            if params.action == "download_files":
+                return self._handle_download_files(client, owner, repo, params)
 
         return ToolResult.failure(
             ToolErrorType.INVALID_INPUT, f"Unsupported action: {params.action!r}"
@@ -322,12 +332,19 @@ class GitHubFetchTool(Tool):
             )
 
         prefix = (params.path or "").strip("/")
+        norm_exts = (
+            tuple(ext if ext.startswith(".") else f".{ext}" for ext in params.extensions)
+            if params.extensions
+            else None
+        )
         filtered: list[dict[str, Any]] = []
         for item in raw_tree:
             if not isinstance(item, dict):
                 continue
             item_path = str(item.get("path", ""))
             if prefix and not (item_path == prefix or item_path.startswith(f"{prefix}/")):
+                continue
+            if norm_exts is not None and not item_path.endswith(norm_exts):
                 continue
             filtered.append(
                 {
@@ -444,4 +461,67 @@ class GitHubFetchTool(Tool):
             "relative_path": f"{owner}__{repo}/{local_rel.as_posix()}",
             "saved_path": str(target_path),
             "size_bytes": len(raw_bytes),
+        }
+
+    def _handle_download_files(
+        self, client: httpx.Client, owner: str, repo: str, params: GitHubFetchInput
+    ) -> ToolResult | dict[str, Any]:
+        if not params.paths:
+            return ToolResult.failure(
+                ToolErrorType.INVALID_INPUT,
+                "`paths` is required and must be non-empty for action='download_files'.",
+            )
+        if len(params.paths) > 30:
+            return ToolResult.failure(
+                ToolErrorType.INVALID_INPUT,
+                f"Too many paths ({len(params.paths)}); maximum allowed is 30.",
+            )
+
+        downloaded: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        not_attempted: list[str] = []
+        skipped_reason: str | None = None
+        first_error: ToolResult | None = None
+
+        for idx, file_path in enumerate(params.paths):
+            single_params = params.model_copy(
+                update={"action": "download_file", "path": file_path, "paths": None}
+            )
+            outcome = self._handle_download_file(client, owner, repo, single_params)
+            if isinstance(outcome, ToolResult):
+                assert outcome.error is not None
+                if first_error is None:
+                    first_error = outcome
+                failed.append(
+                    {
+                        "path": file_path,
+                        "error_type": outcome.error.type.value,
+                        "message": outcome.error.message,
+                    }
+                )
+                if outcome.error.type == ToolErrorType.RATE_LIMITED:
+                    not_attempted = list(params.paths[idx + 1 :])
+                    skipped_reason = "Stopped early due to GitHub API rate_limited error."
+                    break
+            else:
+                downloaded.append(outcome)
+
+        if not downloaded:
+            assert first_error is not None and first_error.error is not None
+            return ToolResult.failure(
+                first_error.error.type,
+                first_error.error.message,
+                details={
+                    "downloaded": downloaded,
+                    "failed": failed,
+                    "not_attempted": not_attempted,
+                    "skipped_reason": skipped_reason,
+                },
+            )
+
+        return {
+            "downloaded": downloaded,
+            "failed": failed,
+            "not_attempted": not_attempted,
+            "skipped_reason": skipped_reason,
         }

@@ -261,6 +261,134 @@ def test_github_fetch_accepts_slash_ref_and_percent_encodes_path(tmp_path: Path)
     assert "/repos/o/r/contents/docs/my%20file%20%231%3F.md?ref=feature%2Fx" in seen_urls[0]
 
 
+def test_list_tree_extensions_filter(tmp_path: Path) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="tree_ext")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "truncated": False,
+                "tree": [
+                    {"path": "README.md", "type": "blob", "size": 10},
+                    {"path": "src/a.py", "type": "blob", "size": 20},
+                    {"path": "src/b.txt", "type": "blob", "size": 30},
+                ],
+            },
+        )
+
+    tool = GitHubFetchTool(ctx, transport=httpx.MockTransport(handler))
+    res = tool.run(
+        {
+            "action": "list_tree",
+            "owner": "o",
+            "repo": "r",
+            "ref": "main",
+            "extensions": [".py"],
+        }
+    )
+
+    assert res.ok is True
+    assert res.data["total_entries"] == 1
+    assert [e["path"] for e in res.data["entries"]] == ["src/a.py"]
+
+
+def test_download_files_rejects_over_30_paths(tmp_path: Path) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="dl_max")
+    tool = GitHubFetchTool(
+        ctx,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    )
+    res = tool.run(
+        {
+            "action": "download_files",
+            "owner": "o",
+            "repo": "r",
+            "paths": [f"f{i}.py" for i in range(31)],
+        }
+    )
+    assert res.ok is False
+    assert res.error is not None
+    assert res.error.type == ToolErrorType.INVALID_INPUT
+
+
+def test_download_files_partial_success_all_fail_and_rate_limit_early_stop(
+    tmp_path: Path,
+) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="dl_batch")
+    py_b64 = base64.b64encode(b"print('ok')\n").decode("ascii")
+
+    def partial_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/good.py"):
+            return httpx.Response(
+                200,
+                json={"type": "file", "encoding": "base64", "size": 12, "content": py_b64},
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    partial_tool = GitHubFetchTool(ctx, transport=httpx.MockTransport(partial_handler))
+    partial = partial_tool.run(
+        {
+            "action": "download_files",
+            "owner": "o",
+            "repo": "r",
+            "paths": ["good.py", "missing.py"],
+        }
+    )
+    assert partial.ok is True
+    assert len(partial.data["downloaded"]) == 1
+    assert partial.data["downloaded"][0]["path"] == "good.py"
+    assert len(partial.data["failed"]) == 1
+    assert partial.data["failed"][0]["error_type"] == "not_found"
+    assert partial.data["not_attempted"] == []
+
+    all_fail_tool = GitHubFetchTool(
+        ctx,
+        transport=httpx.MockTransport(lambda req: httpx.Response(404, json={"message": "No"})),
+    )
+    all_fail = all_fail_tool.run(
+        {
+            "action": "download_files",
+            "owner": "o",
+            "repo": "r",
+            "paths": ["a.py", "b.py"],
+        }
+    )
+    assert all_fail.ok is False
+    assert all_fail.error is not None
+    assert all_fail.error.type == ToolErrorType.NOT_FOUND
+    assert len(all_fail.error.details["failed"]) == 2
+
+    def rl_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/first.py"):
+            return httpx.Response(
+                200,
+                json={"type": "file", "encoding": "base64", "size": 12, "content": py_b64},
+            )
+        return httpx.Response(
+            429,
+            headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1700000000"},
+            json={"message": "rate limited"},
+        )
+
+    rl_tool = GitHubFetchTool(ctx, transport=httpx.MockTransport(rl_handler))
+    rl_res = rl_tool.run(
+        {
+            "action": "download_files",
+            "owner": "o",
+            "repo": "r",
+            "paths": ["first.py", "second.py", "third.py"],
+        }
+    )
+    assert rl_res.ok is True
+    assert [d["path"] for d in rl_res.data["downloaded"]] == ["first.py"]
+    assert len(rl_res.data["failed"]) == 1
+    assert rl_res.data["failed"][0]["path"] == "second.py"
+    assert rl_res.data["failed"][0]["error_type"] == "rate_limited"
+    assert rl_res.data["not_attempted"] == ["third.py"]
+    assert rl_res.data["skipped_reason"] is not None
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_error"),
     [
