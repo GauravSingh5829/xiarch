@@ -3,6 +3,7 @@
 import logging
 from typing import Any
 
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -21,8 +22,10 @@ logger = logging.getLogger(__name__)
 
 
 def _is_retryable_exception(exc: BaseException) -> bool:
-    """Retry only on HTTP 429, 5xx, timeouts, and connection errors."""
-    if isinstance(exc, (TimeoutError, ConnectionError)):
+    """Retry only on HTTP 429, 5xx, timeouts, and transport/connection errors."""
+    if isinstance(
+        exc, (TimeoutError, ConnectionError, httpx.TimeoutException, httpx.TransportError)
+    ):
         return True
     if isinstance(exc, genai_errors.APIError):
         code = getattr(exc, "code", None)
@@ -122,7 +125,12 @@ class GeminiLLMClient(LLMClient):
             raise
         except genai_errors.APIError as exc:
             raise _classify_api_error(exc) from exc
-        except (TimeoutError, ConnectionError) as exc:
+        except (
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ) as exc:
             raise LLMError(
                 LLMErrorKind.TIMEOUT,
                 str(exc) or "Gemini request timed out or lost connection.",

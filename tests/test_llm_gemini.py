@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from google.genai import errors as genai_errors
 
@@ -92,3 +93,23 @@ def test_gemini_raises_empty_response_without_retrying() -> None:
 
     assert exc_info.value.kind == LLMErrorKind.EMPTY_RESPONSE
     assert sdk.models.generate_content.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: httpx.ReadTimeout("read timed out"),
+        lambda: httpx.ConnectError("connection failed"),
+    ],
+)
+def test_gemini_retries_httpx_transport_and_timeout_errors(
+    monkeypatch: pytest.MonkeyPatch, exc_factory
+) -> None:
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    llm, sdk = _make_client_with_side_effects([exc_factory(), exc_factory()], max_retries=2)
+
+    with pytest.raises(LLMError) as exc_info:
+        llm.generate("hello")
+
+    assert exc_info.value.kind == LLMErrorKind.TIMEOUT
+    assert sdk.models.generate_content.call_count == 2
