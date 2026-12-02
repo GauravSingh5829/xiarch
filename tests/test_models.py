@@ -1,9 +1,9 @@
-"""Tests for ToolResult and related Pydantic models."""
+"""Tests for ToolResult, Plan, Step, Finding, and Report Pydantic models."""
 
 import pytest
 from pydantic import ValidationError
 
-from auditor.models import ToolError, ToolErrorType, ToolResult
+from auditor.models import Finding, Plan, Report, Step, ToolError, ToolErrorType, ToolResult
 
 
 def test_tool_result_success_factory() -> None:
@@ -57,3 +57,112 @@ def test_tool_result_rejects_inconsistent_state() -> None:
 def test_tool_result_rejects_negative_duration() -> None:
     with pytest.raises(ValidationError):
         ToolResult(ok=True, data=None, error=None, duration_ms=-0.1)
+
+
+def test_plan_accepts_valid_dag() -> None:
+    plan = Plan(
+        goal="Audit repo",
+        steps=[
+            Step(
+                id="clone",
+                description="Clone repository",
+                tool_name="git_clone",
+                expected_outcome="Repository checked out",
+            ),
+            Step(
+                id="scan",
+                description="Run static checks",
+                tool_name="ruff_check",
+                depends_on=["clone"],
+                expected_outcome="Lint findings collected",
+            ),
+        ],
+    )
+    assert len(plan.steps) == 2
+    assert plan.steps[1].expected_outcome == "Lint findings collected"
+
+
+def test_plan_rejects_duplicate_step_ids() -> None:
+    with pytest.raises(ValidationError, match="Duplicate step id"):
+        Plan(
+            goal="Audit repo",
+            steps=[
+                Step(
+                    id="s1",
+                    description="First",
+                    tool_name="t1",
+                    expected_outcome="ok",
+                ),
+                Step(
+                    id="s1",
+                    description="Duplicate",
+                    tool_name="t2",
+                    expected_outcome="ok",
+                ),
+            ],
+        )
+
+
+def test_plan_rejects_unknown_depends_on() -> None:
+    with pytest.raises(ValidationError, match="unknown step id"):
+        Plan(
+            goal="Audit repo",
+            steps=[
+                Step(
+                    id="s1",
+                    description="First",
+                    tool_name="t1",
+                    depends_on=["missing"],
+                    expected_outcome="ok",
+                ),
+            ],
+        )
+
+
+def test_plan_rejects_dependency_cycles() -> None:
+    with pytest.raises(ValidationError, match="cycle"):
+        Plan(
+            goal="Audit repo",
+            steps=[
+                Step(
+                    id="a",
+                    description="Step A",
+                    tool_name="t1",
+                    depends_on=["b"],
+                    expected_outcome="ok",
+                ),
+                Step(
+                    id="b",
+                    description="Step B",
+                    tool_name="t2",
+                    depends_on=["a"],
+                    expected_outcome="ok",
+                ),
+            ],
+        )
+
+
+def test_finding_and_report_models() -> None:
+    finding = Finding(
+        file="src/app.py",
+        line=42,
+        rule="S105",
+        severity="high",
+        message="Hardcoded secret",
+        suggested_fix="Move secret to environment variable.",
+    )
+    report = Report(
+        goal="Audit repo",
+        summary="Found 1 high-severity issue.",
+        findings=[finding],
+    )
+    assert report.findings[0].severity == "high"
+    assert report.findings[0].line == 42
+
+    with pytest.raises(ValidationError):
+        Finding(
+            file="src/app.py",
+            rule="S105",
+            severity="critical",  # type: ignore[arg-type]
+            message="Invalid severity",
+        )

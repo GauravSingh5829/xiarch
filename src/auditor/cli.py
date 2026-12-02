@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from auditor.config import get_settings
 from auditor.logging_setup import setup_logging
+from auditor.run_context import create_run_context
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,17 +32,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments, initialize logging, and print parsed arguments."""
+    """Parse CLI arguments, initialize RunContext and logging, and print parsed arguments."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
     settings = get_settings()
-    trace_path = setup_logging(settings.runs_dir, verbose=args.verbose)
+    run_context = create_run_context(settings.runs_dir)
+    setup_logging(run_context, log_level=settings.log_level, verbose=args.verbose)
+
     logger = logging.getLogger(__name__)
-    logger.info("Initialized auditor CLI (trace=%s)", trace_path)
+    logger.info(
+        "Initialized auditor CLI (run_id=%s, trace=%s)",
+        run_context.run_id,
+        run_context.trace_path,
+        extra={"event": "cli_initialized"},
+    )
 
     print(
-        f"goal={args.goal!r} verbose={args.verbose} inject_failure={args.inject_failure!r}"
+        f"goal={args.goal!r} verbose={args.verbose} "
+        f"inject_failure={args.inject_failure!r} run_id={run_context.run_id!r}"
     )
     return 0
 
