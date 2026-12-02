@@ -97,3 +97,40 @@ def test_static_analyzer_failure_injection(
     second = tool.run({"target_path": "."})
     assert second.ok is True
     assert second.data["analyzed_files"] == 1
+
+
+def test_static_analyzer_sorts_caps_and_summarizes_findings_and_metrics(
+    tmp_path: Path,
+) -> None:
+    ctx = create_run_context(tmp_path / "runs", run_id="sa_caps")
+
+    # File with syntax error (high severity) and short functions
+    (ctx.workspace_dir / "z_broken.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+
+    # File with unused imports (medium), many missing docstrings (>5), and long function
+    funcs = "\n".join(f"def fn_{i}():\n    return {i}\n" for i in range(7))
+    long_body = "\n".join("    x = 1" for _ in range(10))
+    (ctx.workspace_dir / "a_long.py").write_text(
+        f"import os\nimport sys\n{funcs}\ndef longest():\n{long_body}\n    return 0\n",
+        encoding="utf-8",
+    )
+
+    tool = StaticAnalyzerTool(ctx)
+    res = tool.run({"target_path": ".", "max_findings": 2, "max_metrics": 1})
+
+    assert res.ok is True
+    assert res.data["total_findings"] >= 3
+    assert res.data["findings_truncated"] is True
+    assert len(res.data["findings"]) == 2
+    # High severity (AST-SYNTAX) must come before medium (F401)
+    assert res.data["findings"][0]["severity"] == "high"
+    assert res.data["counts_by_severity"]["high"] >= 1
+    assert len(res.data["counts_by_rule"]) <= 15
+
+    assert res.data["metrics_truncated"] is True
+    assert len(res.data["metrics"]) == 1
+    top_metric = res.data["metrics"][0]
+    assert top_metric["file"] == "a_long.py"
+    assert top_metric["longest_function"]["name"] == "longest"
+    assert top_metric["missing_docstring_count"] == 8
+    assert len(top_metric["missing_docstring_examples"]) == 5

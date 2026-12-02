@@ -5,6 +5,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +18,7 @@ from auditor.tools.base import Tool
 from auditor.tools.file_reader import resolve_workspace_path
 
 _TODO_FIXME_RE = re.compile(r"\b(TODO|FIXME)\b", re.IGNORECASE)
+_SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
 
 def _map_ruff_severity(code: str) -> Literal["info", "low", "medium", "high"]:
@@ -72,7 +74,7 @@ def _compute_python_metrics(file_path: Path, rel_path: str) -> dict[str, Any]:
         "longest_function": longest_function,
         "todo_fixme_count": todo_fixme_count,
         "missing_docstring_count": len(missing_docstrings),
-        "missing_docstrings": missing_docstrings,
+        "missing_docstring_examples": missing_docstrings[:5],
         "syntax_error": syntax_error,
     }
 
@@ -85,6 +87,8 @@ class StaticAnalyzerInput(BaseModel):
         description="File or directory path inside the run workspace to analyze.",
     )
     timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
+    max_findings: int = Field(default=100, ge=1, le=500)
+    max_metrics: int = Field(default=50, ge=1, le=500)
 
 
 class StaticAnalyzerTool(Tool):
@@ -233,7 +237,12 @@ class StaticAnalyzerTool(Tool):
                 "analyzed_files": 0,
                 "ruff_available": True,
                 "ruff_notice": None,
+                "total_findings": 0,
+                "findings_truncated": False,
+                "counts_by_severity": {},
+                "counts_by_rule": {},
                 "findings": [],
+                "metrics_truncated": False,
                 "metrics": [],
             }
 
@@ -260,10 +269,39 @@ class StaticAnalyzerTool(Tool):
                     )
                 )
 
+        sorted_findings = sorted(
+            findings,
+            key=lambda f: (_SEVERITY_RANK.get(f.severity, 99), f.file, f.line or 0),
+        )
+        severity_counts = Counter(f.severity for f in sorted_findings)
+        rule_counts = Counter(f.rule for f in sorted_findings)
+        top_rules = dict(
+            sorted(rule_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
+        )
+
+        capped_findings = sorted_findings[: params.max_findings]
+        findings_truncated = len(sorted_findings) > params.max_findings
+
+        sorted_metrics = sorted(
+            metrics,
+            key=lambda m: (
+                -(m["longest_function"]["lines"] if m["longest_function"] else 0),
+                -m["file_length"],
+                m["file"],
+            ),
+        )
+        capped_metrics = sorted_metrics[: params.max_metrics]
+        metrics_truncated = len(sorted_metrics) > params.max_metrics
+
         return {
             "analyzed_files": len(py_files),
             "ruff_available": ruff_available,
             "ruff_notice": ruff_notice,
-            "findings": [f.model_dump() for f in findings],
-            "metrics": metrics,
+            "total_findings": len(sorted_findings),
+            "findings_truncated": findings_truncated,
+            "counts_by_severity": dict(severity_counts),
+            "counts_by_rule": top_rules,
+            "findings": [f.model_dump() for f in capped_findings],
+            "metrics_truncated": metrics_truncated,
+            "metrics": capped_metrics,
         }
